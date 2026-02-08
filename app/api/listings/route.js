@@ -6,8 +6,11 @@ export const dynamic = 'force-dynamic';
 export async function GET(request) {
     try {
         const { searchParams } = new URL(request.url);
-        const limit = parseInt(searchParams.get('limit')) || 20;
-        const page = parseInt(searchParams.get('page')) || 1;
+        const limitStr = searchParams.get('limit');
+        const pageStr = searchParams.get('page');
+
+        const limit = limitStr ? parseInt(limitStr, 10) : 50; // Default to 50
+        const page = pageStr ? parseInt(pageStr, 10) : 1;
         const skip = (page - 1) * limit;
 
         const client = await clientPromise.catch(err => {
@@ -16,12 +19,12 @@ export async function GET(request) {
         });
 
         if (!client) {
-            return NextResponse.json({ error: 'Database connection failed' }, { status: 503 });
+            return NextResponse.json({ error: 'Database connection failed. Check MONGODB_URI.' }, { status: 503 });
         }
 
         const db = client.db("borrowit");
 
-        // Use aggregation for optimized join and projection
+        // Use aggregation for efficient join and pagination
         const listingsWithLender = await db.collection("listings").aggregate([
             { $sort: { createdAt: -1 } },
             { $skip: skip },
@@ -42,38 +45,42 @@ export async function GET(request) {
             },
             {
                 $project: {
+                    _id: 0, // Or convert to string if needed by client but page.js uses listing.id
                     id: { $toString: "$_id" },
                     title: 1,
                     itemDescription: 1,
                     tag: 1,
-                    photo: 1, // Store cover photo (first one usually)
-                    // Do NOT project the full 'photos' array here to keep response size small
+                    photo: 1,
+                    photos: { $slice: ["$photos", 1] }, // Optimize: Only fetch the first photo for the card view
                     numRequests: 1,
+                    requests: 1,
                     createdAt: 1,
                     ownerUid: 1,
-                    "lender.username": 1,
+                    "lender.username": 1, // Map username to name for display
                     "lender.firebaseUid": 1,
-                    "lender.image": 1,
-                    // If we need the count of photos without the actual data:
-                    photosCount: { $size: { $ifNull: ["$photos", []] } }
+                    "lender.image": 1
                 }
             }
         ]).toArray();
 
+        // The frontend expects `lender.name`, but our user schema has `username`. I will map it in the projection or frontend.
+        // Let's map it here to be safe: lender: { name: "$lender.username", ... }
+
         const finallistings = listingsWithLender.map(l => ({
             ...l,
-            // Fallback for image field used by frontend components
-            image: l.photo || (l.photosCount > 0 ? "/images/placeholder.png" : null),
+            image: l.photos && l.photos.length > 0 ? l.photos[0] : l.photo, // frontend uses .image for cover
+            images: l.photos && l.photos.length > 0 ? l.photos : (l.photo ? [l.photo] : []), // Array of images
             lender: l.lender ? {
                 ...l.lender,
                 name: l.lender.username,
                 id: l.lender.firebaseUid,
+                image: l.lender.image
             } : null
         }));
 
         return NextResponse.json(finallistings);
     } catch (e) {
-        console.error("Error in GET /api/listings:", e);
+        console.error(e);
         return NextResponse.json({ error: 'Internal Server Error' }, { status: 500 });
     }
 }
